@@ -171,18 +171,6 @@ public class AddMojoliciousAppTests
     }
 
     [Fact, RequiresLinux]
-    public void AddMojoliciousApp_WithPerlbrew_PreservesMorboCommand()
-    {
-        var builder = DistributedApplication.CreateBuilder();
-        var resource = builder.AddMojoliciousApp("mojo-api", "api", "app.pl")
-            .WithPerlbrew("5.38.0", perlbrewRoot: "/opt/perlbrew");
-
-        using var app = builder.Build();
-
-        Assert.Equal("morbo", resource.Resource.Command);
-    }
-
-    [Fact, RequiresLinux]
     public async Task AddMojoliciousApp_WithPerlbrewAndLocalLib_PutsLocalBinFirst()
     {
         using var temp = new TempDirectory();
@@ -345,6 +333,118 @@ public class AddMojoliciousAppTests
         }
 
         Assert.Equal(morbo, resource.Resource.Command);
+    }
+
+    [Fact, RequiresLinux]
+    public async Task AddMojoliciousApp_WithCustomCommand_PreservesCallerCommand()
+    {
+        using var temp = new TempDirectory();
+        var morbo = Path.Combine(temp.Path, "local", "bin", "morbo");
+        Directory.CreateDirectory(Path.GetDirectoryName(morbo)!);
+        File.WriteAllText(morbo, string.Empty);
+        var builder = DistributedApplication.CreateBuilder();
+        var resource = builder.AddMojoliciousApp("mojo-api", temp.Path, "app.pl")
+            .WithLocalLib()
+            .WithCommand("/custom/morbo");
+
+        using var app = builder.Build();
+        await LoggingTestHelper.PublishBeforeStartAsync(builder, app);
+        _ = await GetEnvironmentAsync(builder, resource.Resource);
+
+        Assert.Equal("/custom/morbo", resource.Resource.Command);
+    }
+
+    [Fact, RequiresLinux]
+    public async Task AddMojoliciousApp_WithPerlbrewAndLocalLib_RunsMorboWithPerlbrewInterpreter()
+    {
+        using var temp = new TempDirectory();
+        var localMorbo = Path.Combine(temp.Path, "local", "bin", "morbo");
+        Directory.CreateDirectory(Path.GetDirectoryName(localMorbo)!);
+        File.WriteAllText(localMorbo, string.Empty);
+        var perlbrewRoot = Path.Combine(temp.Path, "perlbrew");
+        var expectedPerl = Path.Combine(perlbrewRoot, "perls", "perl-5.38.0", "bin", "perl");
+        var builder = DistributedApplication.CreateBuilder();
+        var resource = builder.AddMojoliciousApp("mojo-api", temp.Path, "app.pl")
+            .WithLocalLib()
+            .WithPerlbrew("5.38.0", perlbrewRoot)
+            .WithArgs("-w", "lib");
+
+        using var app = builder.Build();
+        await LoggingTestHelper.PublishBeforeStartAsync(builder, app);
+        _ = await GetEnvironmentAsync(builder, resource.Resource);
+
+        CommandLineArgsCallbackContext argsContext = new([]);
+        foreach (var argsAnnotation in resource.Resource.Annotations.OfType<CommandLineArgsCallbackAnnotation>())
+        {
+            await argsAnnotation.Callback(argsContext);
+        }
+
+        Assert.Equal(expectedPerl, resource.Resource.Command);
+        Assert.Equal([localMorbo, "app.pl", "-w", "lib"], argsContext.Args);
+    }
+
+    [Fact, RequiresLinux]
+    public async Task AddMojoliciousApp_WithPerlbrewAndAmbientMorbo_UsesPerlSearchFlag()
+    {
+        using var temp = new TempDirectory();
+        var perlbrewRoot = Path.Combine(temp.Path, "perlbrew");
+        var expectedPerl = Path.Combine(perlbrewRoot, "perls", "perl-5.38.0", "bin", "perl");
+        var builder = DistributedApplication.CreateBuilder();
+        var resource = builder.AddMojoliciousApp("mojo-api", temp.Path, "app.pl")
+            .WithPerlbrew("5.38.0", perlbrewRoot)
+            .WithArgs("-w", "lib");
+
+        using var app = builder.Build();
+        await LoggingTestHelper.PublishBeforeStartAsync(builder, app);
+        _ = await GetEnvironmentAsync(builder, resource.Resource);
+
+        CommandLineArgsCallbackContext argsContext = new([]);
+        foreach (var argsAnnotation in resource.Resource.Annotations.OfType<CommandLineArgsCallbackAnnotation>())
+        {
+            await argsAnnotation.Callback(argsContext);
+        }
+
+        Assert.Equal(expectedPerl, resource.Resource.Command);
+        Assert.Equal(["-S", "morbo", "app.pl", "-w", "lib"], argsContext.Args);
+    }
+
+    [Theory, RequiresLinux]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddMojoliciousApp_WithLocalLibAndStructuredPath_PreservesStructuredValue(bool useReferenceExpression)
+    {
+        using var temp = new TempDirectory();
+        var builder = DistributedApplication.CreateBuilder();
+        var extraPath = builder.AddParameter("extra-path", "/custom/bin");
+        var resource = builder.AddMojoliciousApp("mojo-api", temp.Path, "app.pl")
+            .WithLocalLib("vendor/perl5");
+
+        var separator = Path.PathSeparator.ToString();
+
+        if (useReferenceExpression)
+        {
+            resource.WithEnvironment("PATH", ReferenceExpression.Create($"{extraPath}{separator}/usr/bin"));
+        }
+        else
+        {
+            resource.WithEnvironment("PATH", extraPath);
+        }
+
+        using var app = builder.Build();
+        await LoggingTestHelper.PublishBeforeStartAsync(builder, app);
+        var environment = await GetEnvironmentAsync(builder, resource.Resource);
+        var resolvedPath = environment["PATH"] switch
+        {
+            string s => s,
+            IValueProvider provider => await provider.GetValueAsync(TestContext.Current.CancellationToken),
+            _ => throw new InvalidOperationException($"Unexpected PATH value type: {environment["PATH"]?.GetType().FullName}")
+        };
+        var expectedBin = Path.Combine(temp.Path, "vendor", "perl5", "bin");
+        var expectedPath = useReferenceExpression
+            ? $"{expectedBin}{Path.PathSeparator}/custom/bin{Path.PathSeparator}/usr/bin"
+            : $"{expectedBin}{Path.PathSeparator}/custom/bin";
+
+        Assert.Equal(expectedPath, resolvedPath);
     }
 
     [Fact]

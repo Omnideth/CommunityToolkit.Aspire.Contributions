@@ -174,7 +174,8 @@ public static partial class PerlAppResourceBuilderExtensions
         {
             resourceBuilder.WithEnvironment(_ =>
             {
-                if (ResolveMojoliciousExecutable(resourceBuilder.Resource) is { } executable)
+                if (string.Equals(resourceBuilder.Resource.Command, "morbo", StringComparison.Ordinal) &&
+                    ResolveMojoliciousExecutable(resourceBuilder.Resource) is { } executable)
                 {
                     resourceBuilder.WithCommand(executable);
                 }
@@ -314,7 +315,24 @@ public static partial class PerlAppResourceBuilderExtensions
             case EntrypointType.API:
                 if (useMojoliciousRunCommand && builder.ExecutionContext.IsRunMode)
                 {
-                    resourceBuilder.WithArgs(scriptPath);
+                    resourceBuilder.WithArgs(context =>
+                    {
+                        if (TryGetPerlbrewExecutable(resource, out var perlExecutable) &&
+                            string.Equals(resource.Command, perlExecutable, StringComparison.Ordinal))
+                        {
+                            if (ResolveMojoliciousExecutable(resource) is { } morboPath)
+                            {
+                                context.Args.Add(morboPath);
+                            }
+                            else
+                            {
+                                context.Args.Add("-S");
+                                context.Args.Add("morbo");
+                            }
+                        }
+
+                        context.Args.Add(scriptPath);
+                    });
                 }
                 else if (typeOfApi is not null)
                 {
@@ -536,13 +554,8 @@ public static partial class PerlAppResourceBuilderExtensions
         // Resolve the perl executable from the perlbrew environment
         var perlExecutable = environment.GetExecutable("perl");
 
-        // Mojolicious uses morbo in run mode. Keep command-name resolution so local::lib and
-        // perlbrew PATH entries can determine which installed morbo executable is used.
-        if (!builder.ApplicationBuilder.ExecutionContext.IsRunMode ||
-            !builder.Resource.TryGetLastAnnotation<PerlMojoliciousAppAnnotation>(out _))
-        {
-            builder.WithCommand(perlExecutable);
-        }
+        // Switch the resource's command to use the perlbrew perl
+        builder.WithCommand(perlExecutable);
 
         // Attach the annotation with the resolved environment
         builder.WithAnnotation(new PerlbrewEnvironmentAnnotation(normalizedVersion, "perlbrew")
@@ -785,7 +798,7 @@ public static partial class PerlAppResourceBuilderExtensions
         IResourceBuilder<PerlAppResource> resourceBuilder)
     {
         var resource = resourceBuilder.Resource;
-        if (WillInstallMojolicious(resource))
+        if (!UsesMojoliciousDefaultCommand(resource) || WillInstallMojolicious(resource))
         {
             return;
         }
@@ -801,6 +814,24 @@ public static partial class PerlAppResourceBuilderExtensions
                 "https://metacpan.org/pod/Mojolicious");
         }
 #pragma warning restore ASPIRECOMMAND001
+    }
+
+    private static bool UsesMojoliciousDefaultCommand(PerlAppResource resource) =>
+        string.Equals(resource.Command, "morbo", StringComparison.Ordinal) ||
+        (TryGetPerlbrewExecutable(resource, out var perlExecutable) &&
+            string.Equals(resource.Command, perlExecutable, StringComparison.Ordinal));
+
+    private static bool TryGetPerlbrewExecutable(PerlAppResource resource, [NotNullWhen(true)] out string? perlExecutable)
+    {
+        if (resource.TryGetLastAnnotation<PerlbrewEnvironmentAnnotation>(out var perlbrewAnnotation) &&
+            perlbrewAnnotation.Environment is { } perlbrewEnvironment)
+        {
+            perlExecutable = perlbrewEnvironment.GetExecutable("perl");
+            return true;
+        }
+
+        perlExecutable = null;
+        return false;
     }
 
     private static bool WillInstallMojolicious(PerlAppResource resource)
@@ -878,15 +909,65 @@ public static partial class PerlAppResourceBuilderExtensions
         IDictionary<string, object> environmentVariables,
         string binPath)
     {
-        var existingPath = environmentVariables.TryGetValue("PATH", out var configuredPath)
-            ? configuredPath?.ToString()
-            : Environment.GetEnvironmentVariable("PATH");
+        if (!environmentVariables.TryGetValue("PATH", out var configuredPath))
+        {
+            environmentVariables["PATH"] = PrependPathEntries(Environment.GetEnvironmentVariable("PATH"), binPath);
+            return;
+        }
+
+        switch (configuredPath)
+        {
+            case null:
+                environmentVariables["PATH"] = binPath;
+                break;
+
+            case string existingPath:
+                environmentVariables["PATH"] = PrependPathEntries(existingPath, binPath);
+                break;
+
+            case IValueProvider:
+            case IResourceBuilder<IResource> { Resource: IValueProvider }:
+                environmentVariables["PATH"] = new PrependedPathValueProvider(binPath, configuredPath);
+                break;
+
+            default:
+                environmentVariables["PATH"] = PrependPathEntries(configuredPath.ToString(), binPath);
+                break;
+        }
+    }
+
+    private static string PrependPathEntries(string? existingPath, string binPath)
+    {
         var entries = (existingPath ?? string.Empty)
             .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
             .Where(entry => !string.Equals(entry, binPath, StringComparison.Ordinal))
             .Prepend(binPath);
 
-        environmentVariables["PATH"] = string.Join(Path.PathSeparator, entries);
+        return string.Join(Path.PathSeparator, entries);
+    }
+
+    private sealed class PrependedPathValueProvider(
+        string binPath,
+        object existingValue) : IValueProvider, IValueWithReferences
+    {
+        public IEnumerable<object> References => [existingValue];
+
+        public ValueTask<string?> GetValueAsync(CancellationToken cancellationToken = default) =>
+            GetValueAsync(new ValueProviderContext(), cancellationToken);
+
+        public async ValueTask<string?> GetValueAsync(ValueProviderContext context, CancellationToken cancellationToken = default)
+        {
+            var existingPath = existingValue switch
+            {
+                string s => s,
+                IValueProvider provider => await provider.GetValueAsync(context, cancellationToken).ConfigureAwait(false),
+                IResourceBuilder<IResource> { Resource: IValueProvider provider } =>
+                    await provider.GetValueAsync(context, cancellationToken).ConfigureAwait(false),
+                _ => existingValue.ToString()
+            };
+
+            return PrependPathEntries(existingPath, binPath);
+        }
     }
 
     /// <summary>
